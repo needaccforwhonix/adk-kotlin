@@ -963,7 +963,7 @@ internal class LlmAgentTurn(
     emitRecordingsNow(collector, "exhausted reconnects")
     // The exhausting failure surfaces as itself; a go-away resets the count and never gets here.
     failure?.let { throw it }
-    error("live connection could not be resumed after $MAX_RECONNECT_ATTEMPTS attempts")
+    error("live session reconnected $MAX_RECONNECT_ATTEMPTS times without completing a turn")
   }
 
   /**
@@ -1306,10 +1306,11 @@ internal class LlmAgentTurn(
         .receive()
         .takeWhile { response ->
           if (liveTools?.isPaused == true) return@takeWhile false
-          // Store any handle update as-is, so a withdrawn handle clears it, as ADK Python does.
-          response.liveSessionResumptionUpdate?.let {
-            resumptionHandle.store(it.newHandle?.takeIf { h -> h.isNotEmpty() })
-          }
+          // An update sent while the session can't be resumed has no handle; the last one stays.
+          response.liveSessionResumptionUpdate
+            ?.newHandle
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { resumptionHandle.store(it) }
           // A go-away warns of a close; it is not an event.
           val goAway = response.goAway
           if (goAway != null) {

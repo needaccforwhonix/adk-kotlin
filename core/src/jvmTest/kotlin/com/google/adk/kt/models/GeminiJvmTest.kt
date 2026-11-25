@@ -338,6 +338,28 @@ class GeminiJvmTest {
   }
 
   @Test
+  fun generateContent_vertexAi_leavesPartMetadataOutOfSystemInstruction() {
+    mockServer.enqueue(json(GENERATE_CONTENT_RESPONSE))
+    val config = GenerateContentConfig(systemInstruction = INSTRUCTION_WITH_METADATA)
+
+    runBlocking {
+      vertexAiClient().use { client ->
+        val unused =
+          Gemini(client, "gemini-3.1-flash-preview")
+            .generateContent(
+              LlmRequest(contents = listOf(userMessage("Hello")), config = config),
+              stream = false,
+            )
+            .toList()
+      }
+    }
+
+    val body = takeRequestBody()
+    assertThat(body).contains("Be brief.")
+    assertThat(body).doesNotContain("partMetadata")
+  }
+
+  @Test
   fun generateContent_callerSuppliedClient_attachesAdkTrackingHeaders() {
     mockServer.enqueue(json(GENERATE_CONTENT_RESPONSE))
 
@@ -457,6 +479,23 @@ class GeminiJvmTest {
     assertThat(frame).contains("\"clientContent\"")
     assertThat(frame).contains("Hello")
     assertThat(frame).doesNotContain("partMetadata")
+  }
+
+  @Test
+  fun connect_vertexAi_leavesPartMetadataOutOfSystemInstruction() {
+    // The SDK throws if part metadata reaches its Vertex AI converter.
+    val setup = setupFrameWithInstruction(vertexAiClient())
+
+    assertThat(setup).contains("Be brief.")
+    assertThat(setup).doesNotContain("partMetadata")
+  }
+
+  @Test
+  fun connect_geminiApi_keepsPartMetadataInSystemInstruction() {
+    val setup = setupFrameWithInstruction(mockServerClient())
+
+    assertThat(setup).contains("Be brief.")
+    assertThat(setup).contains("partMetadata")
   }
 
   @Test
@@ -1061,6 +1100,18 @@ class GeminiJvmTest {
     val unused = generateThroughMockServer(stream)
   }
 
+  /** Returns the setup frame [client] sends for an instruction carrying part metadata. */
+  private fun setupFrameWithInstruction(client: Client): String? {
+    val server = RecordingLiveServer()
+    mockServer.enqueue(MockResponse.Builder().webSocketUpgrade(server).build())
+    val request =
+      LlmRequest(config = GenerateContentConfig(systemInstruction = INSTRUCTION_WITH_METADATA))
+
+    runBlocking { client.use { Gemini(it, "gemini-live-test").connect(request).closeSession() } }
+
+    return server.setups.poll(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+  }
+
   private fun takeRequestBody(): String =
     mockServer.takeRequest(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)?.body?.utf8().orEmpty()
 
@@ -1184,12 +1235,18 @@ class GeminiJvmTest {
     }
   }
 
-  /** Answers setup as [AnswerLiveSetup] does and keeps the client messages that follow it. */
+  /** Answers setup as [AnswerLiveSetup] does and keeps the setup and later client messages. */
   private class RecordingLiveServer : WebSocketListener() {
+    val setups = LinkedBlockingQueue<String>()
     val messages = LinkedBlockingQueue<String>()
 
     override fun onMessage(webSocket: WebSocket, text: String) {
-      if ("\"setup\"" in text) AnswerLiveSetup.onMessage(webSocket, text) else messages.add(text)
+      if ("\"setup\"" in text) {
+        setups.add(text)
+        AnswerLiveSetup.onMessage(webSocket, text)
+      } else {
+        messages.add(text)
+      }
     }
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) =
@@ -1201,6 +1258,8 @@ class GeminiJvmTest {
   companion object {
     private val ANSWER_SCHEMA =
       Schema(type = Type.OBJECT, properties = mapOf("answer" to Schema(type = Type.STRING)))
+    private val INSTRUCTION_WITH_METADATA =
+      Content(parts = listOf(Part(text = "Be brief.", partMetadata = mapOf("meta" to "data"))))
     private const val RESPONSE_SCHEMA = "responseSchema"
     private const val GENERATE_CONTENT_RESPONSE =
       """{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"""

@@ -29,6 +29,7 @@ import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.failedLiveCallIds
 import com.google.adk.kt.agents.withoutLiveRun
 import com.google.adk.kt.annotations.FrameworkInternalApi
+import com.google.adk.kt.collections.concurrentMutableMapOf
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
 import com.google.adk.kt.types.Content
@@ -120,12 +121,13 @@ private constructor(
       null
     }
 
-  // A standalone node runs under its caller; a follow-up turn's sub-agent, under its ancestor
-  // agents.
+  // A standalone node runs under its caller, if it has a path; a follow-up turn's sub-agent, or a
+  // sub-agent a live root agent's tool runs, under its ancestor agents, as in ADK Python.
   private val nodePath: String =
     Context.buildNodePath(
       parent?.nodePath
-        ?: if (standalone) invocationContext.frameworkData.nodePath else ancestorAgentPath(node),
+        ?: (if (standalone) invocationContext.frameworkData.nodePath else null)
+        ?: ancestorAgentPath(node),
       node.name,
       runId,
     )
@@ -516,8 +518,8 @@ private constructor(
   companion object {
     /**
      * Runs [node] standalone, outside any node activation, as for a tool call: under the caller's
-     * node path, sending its events to [sink]; [node] itself is never replayed. A pause fails
-     * [node] before its request is stored, since a standalone run cannot pause yet.
+     * node path if any, sending its events to [sink]; [node] itself is never replayed. A pause
+     * fails [node] before its request is stored, since a standalone run cannot pause yet.
      */
     suspend fun runStandalone(
       node: Node,
@@ -529,7 +531,7 @@ private constructor(
       overrideBranch: String?,
       overrideIsolationScope: String?,
     ): Context {
-      val parentPath = invocationContext.frameworkData.nodePath
+      val parentPath = invocationContext.frameworkData.nodePath ?: ancestorAgentPath(node)
       return NodeRunner(
           node = node,
           // The caller's node context and mode are its own, not the child's. As in ADK Python, the
@@ -600,52 +602,79 @@ private constructor(
      * exception surfaces; partial events do not wait. If the collector throws a non-cancellation
      * Exception, this attaches each queued node failure to it as suppressed.
      */
+    fun runRoot(node: Node, context: InvocationContext): Flow<Event> =
+      withEventSink(context) { rootContext, sink -> runRootLoop(node, rootContext, sink) }
+
+    /**
+     * Runs [body] on a copy of [context] that carries an invocation event sink, so a tool can run a
+     * node, and emits what [body] sends that sink, waiting as [runRoot] describes. [body]'s
+     * returned failure is thrown once every event sent before it has been emitted.
+     */
     // Confined to the flow's coroutineScope: async sends to channel, and emit runs on the collector
     // coroutine.
     @Suppress("UnsafeCoroutineCrossing")
-    fun runRoot(node: Node, context: InvocationContext): Flow<Event> = flow {
-      val failure = coroutineScope {
-        val channel = Channel<QueuedEvent>(Channel.BUFFERED)
-        val failureDeferred = async {
-          try {
-            val sink = EventSink { event, nodeFailure ->
-              val processed = if (event.partial) null else CompletableDeferred<Unit>()
-              channel.send(QueuedEvent(event, processed, nodeFailure))
-              processed?.await()
-            }
-            // Every context derived from the root copies the sink, so tools can run nodes. A copy
-            // of
-            // the holder starts without the live run, so pass it on.
-            val frameworkData =
-              context.frameworkData.copy(eventSink = InvocationEventSink(sink)).also {
-                it.liveRun = context.frameworkData.liveRun
+    fun withEventSink(
+      context: InvocationContext,
+      body: suspend (InvocationContext, EventSink) -> Throwable?,
+    ): Flow<Event> = flow {
+      // The senders still waiting for their events to be handled, inside this scope or not.
+      val waiting = concurrentMutableMapOf<CompletableDeferred<Unit>, Unit>()
+      val failure =
+        try {
+          coroutineScope {
+            val channel = Channel<QueuedEvent>(Channel.BUFFERED)
+            val failureDeferred = async {
+              try {
+                val sink = EventSink { event, nodeFailure ->
+                  if (event.partial) {
+                    channel.send(QueuedEvent(event, processed = null, nodeFailure))
+                    return@EventSink
+                  }
+                  val processed = CompletableDeferred<Unit>()
+                  waiting[processed] = Unit
+                  try {
+                    channel.send(QueuedEvent(event, processed, nodeFailure))
+                    processed.await()
+                  } finally {
+                    waiting.remove(processed)
+                  }
+                }
+                // Every context derived from this one copies the sink. A copy of the holder starts
+                // without the live run, so pass it on.
+                val frameworkData =
+                  context.frameworkData.copy(eventSink = InvocationEventSink(sink)).also {
+                    it.liveRun = context.frameworkData.liveRun
+                  }
+                body(context.copy(frameworkData = frameworkData), sink)
+              } finally {
+                // Explicit cause: no-arg close() fails to link against kotlinx-coroutines < 1.11.
+                val unused = channel.close(cause = null)
               }
-            runRootLoop(node, context.copy(frameworkData = frameworkData), sink)
-          } finally {
-            // Explicit cause: no-arg close() fails to link against kotlinx-coroutines < 1.11.
-            val unused = channel.close(cause = null)
-          }
-        }
-        // If emit throws, the scope cancels all nodes.
-        channel.consumeEach { (event, processed, nodeFailure) ->
-          try {
-            emit(event)
-          } catch (e: CancellationException) {
-            throw e
-          } catch (e: Exception) {
-            // A cancelled node cannot record its failure, so attach the failure here.
-            if (nodeFailure != null) e.addSuppressed(nodeFailure)
-            // The queue can also contain other error events, so attach their failures.
-            while (true) {
-              val queued = channel.tryReceive().getOrNull() ?: break
-              queued.nodeFailure?.let { e.addSuppressed(it) }
             }
-            throw e
+            // If emit throws, the scope cancels all nodes.
+            channel.consumeEach { (event, processed, nodeFailure) ->
+              try {
+                emit(event)
+              } catch (e: CancellationException) {
+                throw e
+              } catch (e: Exception) {
+                // A cancelled node cannot record its failure, so attach the failure here.
+                if (nodeFailure != null) e.addSuppressed(nodeFailure)
+                // The queue can also contain other error events, so attach their failures.
+                while (true) {
+                  val queued = channel.tryReceive().getOrNull() ?: break
+                  queued.nodeFailure?.let { e.addSuppressed(it) }
+                }
+                throw e
+              }
+              processed?.complete(Unit)
+            }
+            failureDeferred.await()
           }
-          processed?.complete(Unit)
+        } finally {
+          // Lets go any sender still waiting outside this scope, now that [body] has stopped.
+          for (processed in waiting.keys) processed.cancel()
         }
-        failureDeferred.await()
-      }
       if (failure != null) throw failure
     }
 

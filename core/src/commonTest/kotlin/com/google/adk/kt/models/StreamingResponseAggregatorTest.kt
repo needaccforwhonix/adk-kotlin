@@ -242,10 +242,8 @@ class StreamingResponseAggregatorTest {
     assertEquals("2", second.args["b"])
   }
 
-  // A stray nameless willContinue=false marker with no call in progress must be a safe no-op (the
-  // currentFcName != null half of the guard): it must not add a function call nor split the
-  // surrounding text. Without that half it would be treated as a streamed part and prematurely
-  // flush the text buffer, splitting "Hello world" into two parts.
+  // A stray nameless willContinue=false marker with no call in progress must be a safe no-op: it
+  // must not add a function call nor split the surrounding text into two parts.
   @Test
   fun testStrayNamelessMarker_isNoOp_doesNotSplitSurroundingText() = runBlocking {
     val aggregator = StreamingResponseAggregator()
@@ -384,6 +382,288 @@ class StreamingResponseAggregatorTest {
     val finalResp = aggregator.aggregate()
 
     assertEquals("m1", finalResp?.content?.parts?.get(0)?.functionCall?.id)
+  }
+
+  @Test
+  fun streamedCallWithModelId_continuationsAndFinalCarryTheModelId() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val opening =
+      aggregator.processResponse(
+        createFcResp(
+          FunctionCall(
+            name = "tool",
+            id = "m1",
+            partialArgs = listOf(arg("$.x", "a")),
+            willContinue = true,
+          )
+        )
+      )
+    val continuation =
+      aggregator.processResponse(
+        createFcResp(createPartialFc(null, "$.x", "b", willContinue = true))
+      )
+    val closing = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(
+      listOf("m1", "m1", "m1"),
+      listOf(opening, continuation, closing).map { it.content?.parts?.single()?.functionCall?.id },
+    )
+    assertEquals("m1", finalResp?.content?.parts?.single()?.functionCall?.id)
+  }
+
+  @Test
+  fun streamedCallWithoutId_continuationsAndFinalShareTheGeneratedId() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val opening =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("tool", "$.x", "a", willContinue = true))
+      )
+    val continuation =
+      aggregator.processResponse(
+        createFcResp(createPartialFc(null, "$.x", "b", willContinue = true))
+      )
+    val closing = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    val openingId = assertNotNull(opening.content?.parts?.single()?.functionCall?.id)
+    assertTrue(openingId.startsWith(FunctionCall.ADK_FUNCTION_CALL_ID_PREFIX))
+    assertEquals(
+      listOf(openingId, openingId),
+      listOf(continuation, closing).map { it.content?.parts?.single()?.functionCall?.id },
+    )
+    assertEquals(openingId, finalResp?.content?.parts?.single()?.functionCall?.id)
+  }
+
+  @Test
+  fun streamedCallWithEmptyIds_partialsAndFinalShareOneGeneratedId() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val opening =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("tool", "$.x", "a", willContinue = true).copy(id = ""))
+      )
+    val continuation =
+      aggregator.processResponse(
+        createFcResp(createPartialFc(null, "$.x", "b", willContinue = true).copy(id = ""))
+      )
+    val finalResp = aggregator.aggregate()
+
+    val openingId = assertNotNull(opening.content?.parts?.single()?.functionCall?.id)
+    assertTrue(openingId.startsWith(FunctionCall.ADK_FUNCTION_CALL_ID_PREFIX))
+    assertEquals(openingId, continuation.content?.parts?.single()?.functionCall?.id)
+    assertEquals(openingId, finalResp?.content?.parts?.single()?.functionCall?.id)
+  }
+
+  @Test
+  fun twoStreamedCalls_eachFinalCallKeepsItsOpeningChunkId() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val firstOpening =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("first", "$.a", "1", willContinue = true))
+      )
+    val unused1 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val secondOpening =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("second", "$.b", "2", willContinue = true))
+      )
+    val unused2 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    val openingIds =
+      listOf(firstOpening, secondOpening).map { it.content?.parts?.single()?.functionCall?.id }
+    assertEquals(openingIds, finalResp?.content?.parts?.map { it.functionCall?.id })
+    assertEquals(2, openingIds.toSet().size)
+  }
+
+  @Test
+  fun newNamedStreamedCallWhileOneIsOpen_closesTheOpenCallFirst() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val unused2 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_time", "$.zone", "CET", willContinue = true))
+      )
+    val unused3 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(
+      listOf("get_weather" to mapOf("city" to "Paris"), "get_time" to mapOf("zone" to "CET")),
+      functionCallsIn(finalResp),
+    )
+  }
+
+  @Test
+  fun sameNameWithoutArgsWhileACallIsOpen_closesThatCall() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val opening =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val closing = aggregator.processResponse(createFcResp(FunctionCall(name = "get_weather")))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("get_weather" to mapOf("city" to "Paris")), functionCallsIn(finalResp))
+    assertEquals(
+      opening.content?.parts?.single()?.functionCall?.id,
+      closing.content?.parts?.single()?.functionCall?.id,
+    )
+  }
+
+  @Test
+  fun sameNameWithAnotherModelIdWithoutArgsWhileACallIsOpen_closesThatCallUnderTheFirstId() =
+    runBlocking {
+      val aggregator = StreamingResponseAggregator()
+
+      val unused =
+        aggregator.processResponse(
+          createFcResp(
+            FunctionCall(
+              name = "tool",
+              id = "call-1",
+              partialArgs = listOf(arg("$.x", "1")),
+              willContinue = true,
+            )
+          )
+        )
+      val closing =
+        aggregator.processResponse(createFcResp(FunctionCall(name = "tool", id = "call-2")))
+      val finalResp = aggregator.aggregate()
+
+      assertEquals(listOf("tool" to mapOf("x" to "1")), functionCallsIn(finalResp))
+      assertEquals("call-1", finalResp?.content?.parts?.single()?.functionCall?.id)
+      assertEquals("call-2", closing.content?.parts?.single()?.functionCall?.id)
+    }
+
+  @Test
+  fun sameNameWithArgsWhileACallIsOpen_isASeparateCall() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("get_weather", "$.city", "Paris", willContinue = true))
+      )
+    val unused2 =
+      aggregator.processResponse(
+        createFcResp(FunctionCall(name = "get_weather", args = mapOf("city" to "London")))
+      )
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(
+      listOf("get_weather" to mapOf("city" to "Paris"), "get_weather" to mapOf("city" to "London")),
+      functionCallsIn(finalResp),
+    )
+  }
+
+  @Test
+  fun callWithoutArgsWhileANamelessCallIsOpen_closesItUnderThatName() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc(null, "$.x", "a", willContinue = true))
+      )
+    val unused2 = aggregator.processResponse(createFcResp(FunctionCall(name = "get_time")))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("get_time" to mapOf("x" to "a")), functionCallsIn(finalResp))
+  }
+
+  @Test
+  fun namelessChunkBeforeStreamedCall_doesNotLeakIntoIt() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(createFcResp(FunctionCall(partialArgs = listOf(arg("$.x", "a")))))
+    val unused2 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("tool", "$.y", "1", willContinue = true))
+      )
+    val unused3 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("tool" to mapOf("y" to "1")), functionCallsIn(finalResp))
+  }
+
+  @Test
+  fun streamedCallStartedWithoutName_isClosedByAChunkWithoutWillContinue() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc(null, "$.x", "a", willContinue = true))
+      )
+    val unused2 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val unused3 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("tool", "$.y", "1", willContinue = true))
+      )
+    val unused4 = aggregator.processResponse(createFcResp(FunctionCall()))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(listOf("tool" to mapOf("y" to "1")), functionCallsIn(finalResp))
+  }
+
+  @Test
+  fun completeCallWithoutName_getsAnIdButIsNotInTheFinal() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val partial = aggregator.processResponse(createFcResp(FunctionCall(args = mapOf("y" to "2"))))
+    val finalResp = aggregator.aggregate()
+
+    val id = assertNotNull(partial.content?.parts?.single()?.functionCall?.id)
+    assertTrue(id.startsWith(FunctionCall.ADK_FUNCTION_CALL_ID_PREFIX))
+    assertEquals(emptyList(), functionCallsIn(finalResp))
+  }
+
+  @Test
+  fun completeCallWithoutNameWhileACallIsOpen_closesThatCall() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("tool", "$.x", "1", willContinue = true))
+      )
+    val unused2 = aggregator.processResponse(createFcResp(FunctionCall(args = mapOf("y" to "2"))))
+    val unused3 = aggregator.processResponse(createResp("after"))
+    val finalResp = aggregator.aggregate()
+
+    val parts = finalResp?.content?.parts
+    assertEquals(2, parts?.size)
+    assertEquals("tool" to mapOf("x" to "1"), functionCallsIn(finalResp).single())
+    assertEquals("after", parts?.get(1)?.text)
+  }
+
+  @Test
+  fun streamedCallsWhoseClosingChunkOmitsWillContinue_areSeparateCalls() = runBlocking {
+    val aggregator = StreamingResponseAggregator()
+
+    val unused1 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("first", "$.a", "1", willContinue = true))
+      )
+    val unused2 =
+      aggregator.processResponse(createFcResp(FunctionCall(partialArgs = listOf(arg("$.a", "2")))))
+    val unused3 =
+      aggregator.processResponse(
+        createFcResp(createPartialFc("second", "$.b", "x", willContinue = true))
+      )
+    val unused4 =
+      aggregator.processResponse(createFcResp(FunctionCall(partialArgs = listOf(arg("$.b", "y")))))
+    val finalResp = aggregator.aggregate()
+
+    assertEquals(
+      listOf("first" to mapOf("a" to "12"), "second" to mapOf("b" to "xy")),
+      functionCallsIn(finalResp),
+    )
   }
 
   @Test
@@ -1075,6 +1355,11 @@ class StreamingResponseAggregatorTest {
 
   private fun arg(jsonPath: String, value: String) =
     PartialArg(jsonPath = jsonPath, value = PartialArgValue.StringValue(value))
+
+  private fun functionCallsIn(response: LlmResponse?): List<Pair<String, Map<String, Any?>>> =
+    response?.content?.parts.orEmpty().mapNotNull { part ->
+      part.functionCall?.let { it.name to it.args }
+    }
 
   private fun createResp(
     text: String,

@@ -1,5 +1,48 @@
 # Changelog
 
+## [2.1.0](https://github.com/google/adk-kotlin/compare/v2.0.0...v2.1.0) (2026-12-09)
+
+
+### Features
+
+* add ThinkingConfig builder and CascadeLive voice demo ([87f0238](https://github.com/google/adk-kotlin/commit/87f02382539e15724483deb2632ca8f80b117d28))
+* **interop:** add @SingleResult for single-result Publisher tools ([a5980cb](https://github.com/google/adk-kotlin/commit/a5980cbeb659bcaebc950a73580f790b4798274d))
+* **interop:** support CompletionStage return types in @Tool methods ([83ee48c](https://github.com/google/adk-kotlin/commit/83ee48c581ae6bbdb23f91da22e77b716519598f))
+* **live:** add GeminiStt, a Gemini speech-to-text stage ([92a7b94](https://github.com/google/adk-kotlin/commit/92a7b9474b719d4a644616f8e62b573b89693613))
+* **live:** add GeminiTts, a Gemini text-to-speech stage ([83d3b8e](https://github.com/google/adk-kotlin/commit/83d3b8e2d6ef626dd6c4555e28a9e051302c3cd9))
+* **live:** add Publisher bases for Java speech-to-text and text-to-speech stages ([524fd93](https://github.com/google/adk-kotlin/commit/524fd9343e67481adb8adc1c5693a250d5f47ebf))
+* **live:** add the SpeechToText and TextToSpeech stage interfaces ([72d1969](https://github.com/google/adk-kotlin/commit/72d1969db327098ef425397fcc882999d60fae4c))
+* **live:** run a text model live with speech-to-text and text-to-speech stages ([9688643](https://github.com/google/adk-kotlin/commit/96886438dc014451704026a0d321a6ea6c988da8))
+* **live:** run tool calls in the background ([d340d85](https://github.com/google/adk-kotlin/commit/d340d8524e551fcc0db025749e120c2c9370cb9c))
+* **live:** save the user's image frames with saveLiveBlob ([6de2457](https://github.com/google/adk-kotlin/commit/6de24575584b36564027281242abe87c36465b3c))
+* **models:** add LlmRequest.tools ([c4959b2](https://github.com/google/adk-kotlin/commit/c4959b2d4a1ba8d5a7124cfe18b6770d867c0591))
+* **models:** tag Google API tracking headers with the hosting runtime ([72e46d2](https://github.com/google/adk-kotlin/commit/72e46d254f5301919e51e291fe698ec93db56c9c))
+* upgrade google-genai-kotlin to 2.5.0 ([f4d4de7](https://github.com/google/adk-kotlin/commit/f4d4de7d4f54df1f23de04dcf0ef68e0442e0c8d))
+
+
+### Bug Fixes
+
+* deliver the streamed Gemini chunk sent just before an error ([c823a8a](https://github.com/google/adk-kotlin/commit/c823a8a03199a3d4ed4c20f349693246deb8a948))
+* **live:** adapt live sessions to Gemini 3.0+ Live models ([205a7b6](https://github.com/google/adk-kotlin/commit/205a7b638c08d413ecff85e540beb7ba3c6fbd95))
+* **live:** default GeminiTts to one prebuilt voice ([8fbcda0](https://github.com/google/adk-kotlin/commit/8fbcda09754ddee68c027f714cb2a1130acd471c))
+* **live:** mark Gemini 3.0+ Live input transcriptions finished on arrival ([a794ff9](https://github.com/google/adk-kotlin/commit/a794ff93b89cd75340af46c0096406bba370008d))
+* **live:** reconnect after a live socket is lost without a close frame ([53f577d](https://github.com/google/adk-kotlin/commit/53f577d93315943d9b2b46b250d135625a721212))
+* **live:** run ordinary tools in the background in live chat nodes ([3483102](https://github.com/google/adk-kotlin/commit/3483102760b30cca7e8aba6a52df15a04b4a2235))
+* **live:** save a turn's recordings before its turn-end event ([4700f92](https://github.com/google/adk-kotlin/commit/4700f9240ccbfb6ad2f630fba61ab7140bebb383))
+* **live:** save model audio that arrives with an interruption ([18a48d6](https://github.com/google/adk-kotlin/commit/18a48d69e0fb9fe43d42a34fab919be206a634cf))
+* **live:** start no CascadeLive reasoning turn for a handover's tool answer ([eaae490](https://github.com/google/adk-kotlin/commit/eaae4904beab13f68d5f9631e9c2433572ea9478))
+* **live:** warn once per unsupported blob type in saveLiveBlob ([af6ce90](https://github.com/google/adk-kotlin/commit/af6ce9044b8b492004463f813e967338916cb00a))
+* **runners:** close the tools of parallel workflow nodes ([8a38eb4](https://github.com/google/adk-kotlin/commit/8a38eb421c09c3207f6a3b3a057b479a2508f715))
+* **workflow:** make raiseOnWait check the agent a handoff ends with ([55e3024](https://github.com/google/adk-kotlin/commit/55e3024db738aaa6bfc3595262e4693eb5117719))
+
+
+### Documentation
+
+* **examples:** add a live multi-agent example and its Java port ([9feda93](https://github.com/google/adk-kotlin/commit/9feda934f4b6b7ea4fe7e1a8f0bf1fdae10fed93))
+* **examples:** add a live non-blocking tool example and its Java port ([04c0b92](https://github.com/google/adk-kotlin/commit/04c0b92cc88ab4cd951406d67ef27b9064feaff6))
+* **examples:** add a live single-agent example and its Java port ([9339a84](https://github.com/google/adk-kotlin/commit/9339a8404fdd0b37ba678cf20e6c39b3bb326cc4))
+* **live:** clarify how CascadeLive records TtsEvent.SpokenOutput ([73a123f](https://github.com/google/adk-kotlin/commit/73a123feee3108a76aad21f04316532b975f7ccf))
+
 ## [2.0.0](https://github.com/google/adk-kotlin/compare/v1.7.0...v2.0.0) (2026-12-04)
 
 

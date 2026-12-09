@@ -53,6 +53,7 @@ import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -135,7 +136,10 @@ constructor(
   internal var stableSession: Duration = 30.seconds
   internal var timeSource: TimeSource = TimeSource.Monotonic
 
-  /** Transcribes [audio], emitting speech starts, interim transcripts and finished user turns. */
+  /**
+   * Transcribes [audio], emitting speech starts, interim transcripts, and finished user turns.
+   * Emits an empty final transcript when the server drops an utterance after interim transcripts.
+   */
   override fun transcribe(audio: Flow<AudioChunk>): Flow<SttEvent> =
     channelFlow {
         val events = this
@@ -157,6 +161,8 @@ constructor(
                 val unused = events.trySend(it)
               },
               onFinalized = stream::markFinalized,
+              scope = this,
+              quiet = flushQuiet,
             )
           runSessions(stream, state)
         }
@@ -220,6 +226,7 @@ constructor(
             if (ended) flush(session, stream, state, receiver)
             ended
           } catch (e: Exception) {
+            state.endSession()
             // A send fails once the server closes the session; the close code decides the outcome.
             val closed = e is ClosedSendChannelException || e is CancellationException
             if (closed && currentCoroutineContext().isActive) {
@@ -227,10 +234,13 @@ constructor(
             }
             throw e
           }
+        state.endSession()
         receiver.cancel()
         ended
       }
     } finally {
+      // Before closing and opening the next session, which can take longer than the wait.
+      state.endSession()
       withContext(NonCancellable) {
         try {
           GeminiLiveConnection.closeOrDrop(session)
@@ -285,6 +295,7 @@ constructor(
     state: TranscriptionState,
     receiver: Job,
   ) {
+    state.endSegment()
     if (clientVad) {
       session.sendRealtimeInput(activityEnd = GenAiActivityEnd())
       if (withTimeoutOrNull(flushTimeout) { state.activityEnded.first { it } } == null) {
@@ -518,6 +529,10 @@ private class TranscriptionState(
   private val emit: (SttEvent) -> Unit,
   /** Called once the server is done with an utterance. */
   private val onFinalized: () -> Unit,
+  /** Used to wait after an activity end leaves interim transcripts without a final. */
+  private val scope: CoroutineScope,
+  /** How long to wait for a final after an activity end. */
+  private val quiet: Duration,
 ) {
   /** Between the server detecting speech and it ending. */
   private var speaking = false
@@ -528,9 +543,23 @@ private class TranscriptionState(
   /** Set when this session replaced one mid-utterance whose start was already reported. */
   private var resumed = false
 
+  /**
+   * Set while an interim transcript has no final transcript yet; kept when a session is replaced.
+   */
+  private var hypothesisOpen = false
+
   /** Set when the server asks the client to reconnect. */
   var goAway = false
     private set
+
+  /** Set once the client ends the segment; activity end can precede the final transcript. */
+  private var segmentEnding = false
+
+  /** Ends the open hypothesis `quiet` after activity end if nothing else does; see `deferEnd`. */
+  private var deferredEnd: Job? = null
+
+  /** Set when this session is ending so an activity end does not schedule an empty final. */
+  private var sessionEnding = false
 
   /** Whether the server accepted this session's setup. */
   val setupComplete = MutableStateFlow(false)
@@ -547,6 +576,8 @@ private class TranscriptionState(
 
   /** Starts over for a new session, which first hears the audio sent again. */
   fun startSession() {
+    deferredEnd?.cancel()
+    sessionEnding = false
     // Kept when the last session also dropped before the server heard the utterance again.
     resumed = resumed || pending
     speaking = false
@@ -566,6 +597,8 @@ private class TranscriptionState(
       GenAiVoiceActivityType.ACTIVITY_END -> {
         speaking = false
         activityEnded.value = true
+        // The server can end an activity without a final for its interim transcripts.
+        if (hypothesisOpen && !segmentEnding && !sessionEnding) deferEnd()
       }
       else -> {}
     }
@@ -578,6 +611,7 @@ private class TranscriptionState(
         startSpeech()
         if (text != partial) {
           partial = text
+          hypothesisOpen = true
           // The full hypothesis so far, which replaces the previous one.
           emit(SttEvent.Transcript(text, partial = true))
         }
@@ -588,13 +622,54 @@ private class TranscriptionState(
       ?.takeIf { it.isNotEmpty() }
       ?.let { text ->
         finalize()
+        hypothesisOpen = false
         emit(SttEvent.Transcript(text, partial = false))
       }
     // The server is done with the utterance, whether or not it had words.
-    if (content.generationComplete == true) finalize()
+    if (content.generationComplete == true) {
+      finalize()
+      endOpenHypothesis()
+    }
+  }
+
+  /** Emits an empty final for interim transcripts with no final, so nothing keeps waiting. */
+  private fun endOpenHypothesis() {
+    if (!hypothesisOpen) return
+    hypothesisOpen = false
+    emit(SttEvent.Transcript("", partial = false))
+  }
+
+  /**
+   * Ends the open hypothesis after `quiet`, as `generationComplete` would, unless a speech start,
+   * an interim transcript, the segment end, or the session end comes first. If a final transcript
+   * comes first, nothing is left to end.
+   */
+  // The lint cannot see that `scope` runs on the transcription's serial dispatcher too.
+  @Suppress("UnsafeCoroutineCrossing")
+  private fun deferEnd() {
+    deferredEnd?.cancel()
+    deferredEnd = scope.launch {
+      delay(quiet)
+      if (!hypothesisOpen) return@launch
+      finalize()
+      endOpenHypothesis()
+    }
+  }
+
+  /** Stops waiting to end the open hypothesis, which the next session may still finalize. */
+  fun endSession() {
+    sessionEnding = true
+    deferredEnd?.cancel()
+  }
+
+  /** Marks the end of the segment, after which an activity end can precede the final. */
+  fun endSegment() {
+    segmentEnding = true
+    deferredEnd?.cancel()
   }
 
   private fun startSpeech() {
+    deferredEnd?.cancel()
     if (speaking) return
     speaking = true
     activityEnded.value = false

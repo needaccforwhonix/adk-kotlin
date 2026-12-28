@@ -28,6 +28,8 @@ import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.callbacks.CallbackChoice
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.events.EventActions
+import com.google.adk.kt.models.FileUriPolicy
+import com.google.adk.kt.models.FileUriPolicy.DisallowedAction
 import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
@@ -412,7 +414,7 @@ class A2AAgentImplTest {
 
   @Test
   fun runAsync_aggregatesFiles() = runTest {
-    val agent = createTestAgent()
+    val agent = createTestAgent(fileUriPolicy = FileUriPolicy.allowStandardUris())
     mockStreamResponse(this) { consumer ->
       consumer.accept(createPartialEvent("Here is a file: ", true, false), agentCard)
       consumer.accept(
@@ -431,6 +433,86 @@ class A2AAgentImplTest {
     assertThat(events[2].content?.parts?.firstOrNull()?.fileData?.fileUri)
       .isEqualTo("http://example.com/file.txt")
     assertThat(events[3].content?.parts?.firstOrNull()?.text).isEqualTo("Done")
+  }
+
+  @Test
+  fun runAsync_disallowedFileUri_defaultPolicy_replacesWithPlaceholder() = runTest {
+    val agent = createTestAgent() // Default policy admits only the session's own artifacts.
+    mockStreamResponse(this) { consumer ->
+      consumer.accept(
+        createPartialFileEvent("http://example.com/file.txt", "text/plain"),
+        agentCard,
+      )
+      consumer.accept(createFinalEvent("Done"), agentCard)
+    }
+
+    val events = agent.runAsync(invocationContext).toList()
+
+    assertThat(events.none { it.content?.parts?.any { p -> p.fileData != null } == true }).isTrue()
+    assertThat(
+        events.any {
+          it.content?.parts?.any { p -> p.text?.contains("not loaded") == true } == true
+        }
+      )
+      .isTrue()
+  }
+
+  @Test
+  fun runAsync_disallowedFileUri_rejectPolicy_emitsErrorEvent() = runTest {
+    val agent =
+      createTestAgent(fileUriPolicy = FileUriPolicy(onDisallowed = DisallowedAction.REJECT))
+    mockStreamResponse(this) { consumer ->
+      consumer.accept(
+        createPartialFileEvent("http://example.com/file.txt", "text/plain"),
+        agentCard,
+      )
+    }
+
+    val events = agent.runAsync(invocationContext).toList()
+
+    assertThat(events.any { it.errorMessage?.contains("DisallowedFileUriException") == true })
+      .isTrue()
+  }
+
+  @Test
+  fun runAsync_ownArtifactFileUri_admittedViaForSession() = runTest {
+    // Deny-all except the session's own artifacts; forSession binds the invocation's app/user/id
+    // (demo/user/session-1), so the remote's reference to this session's own artifact is admitted.
+    val agent =
+      createTestAgent(fileUriPolicy = FileUriPolicy(ownArtifactBuckets = setOf("mybucket")))
+    val uri = "gs://mybucket/demo/user/session-1/report.pdf/0"
+    mockStreamResponse(this) { consumer ->
+      consumer.accept(createPartialFileEvent(uri, "application/pdf"), agentCard)
+      consumer.accept(createFinalEvent("Done"), agentCard)
+    }
+
+    val events = agent.runAsync(invocationContext).toList()
+
+    assertThat(events.any { it.content?.parts?.any { p -> p.fileData?.fileUri == uri } == true })
+      .isTrue()
+  }
+
+  @Test
+  fun runAsync_otherSessionArtifactFileUri_notAdmitted() = runTest {
+    // The bound policy admits only THIS session's (session-1) own artifacts; another session's
+    // artifact reference is not admitted and becomes a placeholder.
+    val agent =
+      createTestAgent(fileUriPolicy = FileUriPolicy(ownArtifactBuckets = setOf("mybucket")))
+    val uri = "gs://mybucket/demo/user/session-9/report.pdf/0"
+    mockStreamResponse(this) { consumer ->
+      consumer.accept(createPartialFileEvent(uri, "application/pdf"), agentCard)
+      consumer.accept(createFinalEvent("Done"), agentCard)
+    }
+
+    val events = agent.runAsync(invocationContext).toList()
+
+    assertThat(events.none { it.content?.parts?.any { p -> p.fileData != null } == true }).isTrue()
+    assertThat(
+        events.any {
+          it.content?.parts?.any { p -> p.text?.contains("not loaded") == true } == true
+        }
+      )
+      .isTrue()
   }
 
   @Test
@@ -1804,6 +1886,7 @@ class A2AAgentImplTest {
       capturedStreaming = streaming
       mockClient
     },
+    fileUriPolicy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
   ): BaseRemoteA2AAgent {
     return A2AAgentImpl(
       name = "remote-agent",
@@ -1812,6 +1895,7 @@ class A2AAgentImplTest {
       transportSupportsStreaming = transportSupportsStreaming,
       beforeAgentCallbacks = beforeCallbacks,
       afterAgentCallbacks = afterCallbacks,
+      fileUriPolicy = fileUriPolicy,
     )
   }
 

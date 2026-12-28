@@ -33,6 +33,7 @@ import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.BeforeAgentCallback
 import com.google.adk.kt.events.Event
 import com.google.adk.kt.logging.LoggerFactory
+import com.google.adk.kt.models.FileUriPolicy
 import java.util.concurrent.atomic.AtomicReference
 import java.util.function.BiConsumer
 import java.util.function.Consumer
@@ -74,6 +75,7 @@ internal class A2AAgentImpl(
   subAgents: List<BaseAgent> = emptyList(),
   beforeAgentCallbacks: List<BeforeAgentCallback> = emptyList(),
   afterAgentCallbacks: List<AfterAgentCallback> = emptyList(),
+  private val fileUriPolicy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
 ) :
   BaseRemoteA2AAgent(
     name = name,
@@ -210,7 +212,12 @@ internal class A2AAgentImpl(
   ): EventProcessResult {
     val task = responseEvent.taskOrNull
     val events = mutableListOf<Event>()
-    val adkEvent = responseEvent.toAdkEvent(context)
+    // Bind the policy to the invoking session so it admits that session's own artifacts; an unkeyed
+    // session (null id) leaves it unbound, as ADK Java does.
+    val key = context.session.key
+    val policy =
+      key.id?.let { fileUriPolicy.forSession(key.appName, key.userId, it) } ?: fileUriPolicy
+    val adkEvent = responseEvent.toAdkEvent(context, policy)
     if (adkEvent != null) {
       events.addAll(
         a2aAggregator.processEvent(

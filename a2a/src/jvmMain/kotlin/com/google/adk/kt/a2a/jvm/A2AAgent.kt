@@ -23,6 +23,8 @@ import com.google.adk.kt.agents.BaseAgent
 import com.google.adk.kt.annotations.AdkJavaInteropApi
 import com.google.adk.kt.callbacks.AfterAgentCallback
 import com.google.adk.kt.callbacks.BeforeAgentCallback
+import com.google.adk.kt.models.FileUriPolicy
+import kotlin.jvm.JvmOverloads
 import org.a2aproject.sdk.client.Client
 import org.a2aproject.sdk.client.config.ClientConfig
 import org.a2aproject.sdk.client.http.A2AHttpClient
@@ -47,6 +49,9 @@ import org.a2aproject.sdk.spec.AgentCard
  * @param subAgents child agents in the ADK agent tree.
  * @param beforeAgentCallbacks callbacks invoked before the agent runs.
  * @param afterAgentCallbacks callbacks invoked after the agent runs.
+ * @param fileUriPolicy decides which file URIs from the remote agent may reach the model; defaults
+ *   to [FileUriPolicy.defaultPolicy], which admits only the session's own artifacts. A URI the
+ *   policy rejects (its REJECT action) ends the turn with an error event.
  */
 fun A2AAgent(
   name: String,
@@ -56,6 +61,7 @@ fun A2AAgent(
   subAgents: List<BaseAgent> = emptyList(),
   beforeAgentCallbacks: List<BeforeAgentCallback> = emptyList(),
   afterAgentCallbacks: List<AfterAgentCallback> = emptyList(),
+  fileUriPolicy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
 ): BaseRemoteA2AAgent =
   A2AAgentImpl(
     name = name,
@@ -71,6 +77,7 @@ fun A2AAgent(
     subAgents = subAgents,
     beforeAgentCallbacks = beforeAgentCallbacks,
     afterAgentCallbacks = afterAgentCallbacks,
+    fileUriPolicy = fileUriPolicy,
   )
 
 /**
@@ -86,6 +93,9 @@ fun A2AAgent(
  * @param subAgents child agents in the ADK agent tree.
  * @param beforeAgentCallbacks callbacks invoked before the agent runs.
  * @param afterAgentCallbacks callbacks invoked after the agent runs.
+ * @param fileUriPolicy decides which file URIs from the remote agent may reach the model; defaults
+ *   to [FileUriPolicy.defaultPolicy], which admits only the session's own artifacts. A URI the
+ *   policy rejects (its REJECT action) ends the turn with an error event.
  */
 suspend fun A2AAgent(
   name: String,
@@ -95,6 +105,7 @@ suspend fun A2AAgent(
   subAgents: List<BaseAgent> = emptyList(),
   beforeAgentCallbacks: List<BeforeAgentCallback> = emptyList(),
   afterAgentCallbacks: List<AfterAgentCallback> = emptyList(),
+  fileUriPolicy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
 ): BaseRemoteA2AAgent =
   A2AAgent(
     name = name,
@@ -104,6 +115,7 @@ suspend fun A2AAgent(
     subAgents = subAgents,
     beforeAgentCallbacks = beforeAgentCallbacks,
     afterAgentCallbacks = afterAgentCallbacks,
+    fileUriPolicy = fileUriPolicy,
   )
 
 /**
@@ -118,13 +130,19 @@ suspend fun A2AAgent(
  * @property subAgents child agents in the ADK agent tree.
  * @property beforeAgentCallbacks callbacks invoked before the agent runs.
  * @property afterAgentCallbacks callbacks invoked after the agent runs.
+ * @property fileUriPolicy decides which file URIs from the remote agent may reach the model;
+ *   defaults to [FileUriPolicy.defaultPolicy], which admits only the session's own artifacts. A URI
+ *   the policy rejects (its REJECT action) ends the turn with an error event.
  */
-data class A2AAgentConfig(
+data class A2AAgentConfig
+@JvmOverloads
+constructor(
   val httpClient: A2AHttpClient = JdkA2AHttpClient(),
   val description: String? = null,
   val subAgents: List<BaseAgent> = emptyList(),
   val beforeAgentCallbacks: List<BeforeAgentCallback> = emptyList(),
   val afterAgentCallbacks: List<AfterAgentCallback> = emptyList(),
+  val fileUriPolicy: FileUriPolicy = FileUriPolicy.defaultPolicy(),
 ) {
   /**
    * Returns a [Builder] initialized with this instance's properties, primarily for Java callers.
@@ -139,6 +157,7 @@ data class A2AAgentConfig(
       .subAgents(subAgents)
       .beforeAgentCallbacks(beforeAgentCallbacks)
       .afterAgentCallbacks(afterAgentCallbacks)
+      .fileUriPolicy(fileUriPolicy)
 
   /**
    * Fluent builder for [A2AAgentConfig], provided primarily for Java callers. Any property left
@@ -152,6 +171,7 @@ data class A2AAgentConfig(
     private var subAgents: List<BaseAgent> = emptyList()
     private var beforeAgentCallbacks: List<BeforeAgentCallback> = emptyList()
     private var afterAgentCallbacks: List<AfterAgentCallback> = emptyList()
+    private var fileUriPolicy: FileUriPolicy = FileUriPolicy.defaultPolicy()
 
     fun httpClient(httpClient: A2AHttpClient): Builder = apply { this.httpClient = httpClient }
 
@@ -167,6 +187,10 @@ data class A2AAgentConfig(
       this.afterAgentCallbacks = afterAgentCallbacks
     }
 
+    fun fileUriPolicy(fileUriPolicy: FileUriPolicy): Builder = apply {
+      this.fileUriPolicy = fileUriPolicy
+    }
+
     fun build(): A2AAgentConfig =
       A2AAgentConfig(
         httpClient = httpClient ?: JdkA2AHttpClient(),
@@ -174,6 +198,7 @@ data class A2AAgentConfig(
         subAgents = subAgents,
         beforeAgentCallbacks = beforeAgentCallbacks,
         afterAgentCallbacks = afterAgentCallbacks,
+        fileUriPolicy = fileUriPolicy,
       )
   }
 
@@ -194,6 +219,7 @@ fun A2AAgent(name: String, agentCard: AgentCard, config: A2AAgentConfig): BaseRe
     subAgents = config.subAgents,
     beforeAgentCallbacks = config.beforeAgentCallbacks,
     afterAgentCallbacks = config.afterAgentCallbacks,
+    fileUriPolicy = config.fileUriPolicy,
   )
 
 /**
@@ -213,4 +239,5 @@ suspend fun A2AAgent(
     subAgents = config.subAgents,
     beforeAgentCallbacks = config.beforeAgentCallbacks,
     afterAgentCallbacks = config.afterAgentCallbacks,
+    fileUriPolicy = config.fileUriPolicy,
   )

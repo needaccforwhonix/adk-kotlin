@@ -17,6 +17,9 @@ package com.google.adk.kt.a2a.converters
 
 import com.google.adk.kt.agents.InvocationContext
 import com.google.adk.kt.events.Event
+import com.google.adk.kt.models.DisallowedFileUriException
+import com.google.adk.kt.models.FileUriPolicy
+import com.google.adk.kt.models.FileUriPolicy.DisallowedAction
 import com.google.adk.kt.sessions.Session
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.testing.DummyAgent
@@ -641,10 +644,87 @@ class A2aConvertersTest {
   fun toAdk_convertsAllSupportedParts() {
     val a2aParts =
       listOf(TextPart("text"), FilePart(FileWithUri("text/plain", "file.txt", "http://file.txt")))
-    val result = a2aParts.toAdk()
+    val result = a2aParts.toAdk(FileUriPolicy.allowStandardUris())
     assertThat(result.size).isEqualTo(2)
     assertThat(result[0].text).isEqualTo("text")
     assertThat(result[1].fileData).isNotNull()
+  }
+
+  @Test
+  fun toAdk_fileUriPolicyDisallows_replacesWithPlaceholderKeepingMetadata() {
+    // allowStandardUris admits gs/http/https; file:// is never safe, so it is not admitted and the
+    // default action (PLACEHOLDER) replaces it with a text note, keeping the part's metadata.
+    val filePart =
+      FilePart(FileWithUri("text/plain", "secret.txt", "file:///etc/passwd"), mapOf("k" to "v"))
+
+    val result = listOf<A2APart<*>>(filePart).toAdk(FileUriPolicy.allowStandardUris())
+
+    assertThat(result).hasSize(1)
+    assertThat(result[0].fileData).isNull()
+    assertThat(result[0].text)
+      .isEqualTo("[A2A file reference not loaded: name=\"secret.txt\", mime=\"text/plain\"]")
+    assertThat(result[0].partMetadata).isEqualTo(mapOf("k" to "v"))
+  }
+
+  @Test
+  fun toAdk_fileUriPolicyDrop_removesDisallowedPart() {
+    val parts =
+      listOf<A2APart<*>>(
+        TextPart("keep"),
+        FilePart(FileWithUri("text/plain", "secret.txt", "file:///etc/passwd")),
+      )
+
+    val result = parts.toAdk(FileUriPolicy(onDisallowed = DisallowedAction.DROP))
+
+    assertThat(result.map { it.text }).containsExactly("keep")
+  }
+
+  @Test
+  fun toAdk_fileUriPolicyReject_throws() {
+    val parts =
+      listOf<A2APart<*>>(FilePart(FileWithUri("text/plain", "secret.txt", "file:///etc/passwd")))
+
+    assertFailsWith<DisallowedFileUriException> {
+      parts.toAdk(FileUriPolicy(onDisallowed = DisallowedAction.REJECT))
+    }
+  }
+
+  @Test
+  fun toAdk_functionResponseFileUri_policyDropsOnlyTheDisallowedNestedPart() {
+    // A remote agent can smuggle a file URI through a function_response's nested parts; the policy
+    // must check those too. allowStandardUris admits gs:// but not file://.
+    val data =
+      mapOf(
+        "name" to "fetch",
+        "response" to emptyMap<String, Any?>(),
+        "parts" to
+          listOf(
+            mapOf("fileData" to mapOf("fileUri" to "file:///etc/passwd")),
+            mapOf("fileData" to mapOf("fileUri" to "gs://okbucket/allowed.pdf")),
+          ),
+      )
+    val dataPart = DataPart(data, mapOf(MetadataKeys.TYPE to TYPE_FUNCTION_RESPONSE))
+
+    val result = listOf<A2APart<*>>(dataPart).toAdk(FileUriPolicy.allowStandardUris())
+
+    assertThat(result).hasSize(1)
+    val parts = result[0].functionResponse?.parts
+    assertThat(parts?.map { it.fileData?.fileUri }).containsExactly("gs://okbucket/allowed.pdf")
+  }
+
+  @Test
+  fun toAdk_functionResponseFileUri_rejectThrows() {
+    val data =
+      mapOf(
+        "name" to "fetch",
+        "response" to emptyMap<String, Any?>(),
+        "parts" to listOf(mapOf("fileData" to mapOf("fileUri" to "file:///etc/passwd"))),
+      )
+    val dataPart = DataPart(data, mapOf(MetadataKeys.TYPE to TYPE_FUNCTION_RESPONSE))
+
+    assertFailsWith<DisallowedFileUriException> {
+      listOf<A2APart<*>>(dataPart).toAdk(FileUriPolicy(onDisallowed = DisallowedAction.REJECT))
+    }
   }
 
   @Test
@@ -1640,6 +1720,24 @@ class A2aConvertersTest {
   }
 
   @Test
+  fun taskToEvent_inputRequired_skipsPlaceholderAndUsesEarlierPrompt() {
+    // A disallowed file becomes a placeholder; it must not be taken as the user-input prompt, so
+    // the
+    // earlier real text is used instead (mirrors ADK Python's _extract_user_input_prompt).
+    val file = FilePart(FileWithUri("image/png", "a.png", "gs://bucket/a.png"))
+    val task = taskWithStatusParts(TaskState.TASK_STATE_INPUT_REQUIRED, TextPart("Approve?"), file)
+
+    val result = task.toAdkEvent(invocationContext)
+
+    val parts = result.content?.parts.orEmpty()
+    val call = parts.firstNotNullOfOrNull { it.functionCall }
+    assertThat(call?.name).isEqualTo("mock_function_call_for_required_user_input")
+    assertThat(call?.args).containsExactly("input_required", "Approve?")
+    assertThat(parts.any { it.text?.startsWith("[A2A file reference not loaded:") == true })
+      .isTrue()
+  }
+
+  @Test
   fun taskToEvent_inputRequiredWithDataPrompt_usesItsData() {
     val data = mapOf("question" to "Pick one", "options" to listOf("a", "b"))
     val task = taskWithStatusParts(TaskState.TASK_STATE_INPUT_REQUIRED, DataPart(data))
@@ -2489,7 +2587,10 @@ class A2aConvertersTest {
 
   @Test
   fun taskToEvent_withFailedState_noTextPart_returnsFallbackErrorMessage() {
-    val nonTextPart = FilePart(FileWithUri("text/plain", "file.txt", "http://file.txt"))
+    // An allowed (non-placeholder) file stays as non-text fileData, so the single-text-part
+    // error-message path does not apply and the fallback message is used. A disallowed file would
+    // become placeholder text, which (mirroring Java/Python) IS used as the error message.
+    val nonTextPart = FilePart(FileWithUri("text/plain", "file.txt", "gs://okbucket/file.txt"))
     val statusMessage =
       Message.builder().role(Message.Role.ROLE_AGENT).parts(listOf(nonTextPart)).build()
     val status = TaskStatus(TaskState.TASK_STATE_FAILED, statusMessage, null)
@@ -2501,9 +2602,34 @@ class A2aConvertersTest {
         .artifacts(emptyList())
         .build()
 
-    val result = task.toAdkEvent(invocationContext)
+    val result = task.toAdkEvent(invocationContext, FileUriPolicy.allowStandardUris())
     assertThat(result).isNotNull()
     assertThat(result.errorMessage).isEqualTo(DEFAULT_ERROR_MESSAGE)
+  }
+
+  @Test
+  fun taskToEvent_failedState_disallowedFile_usesPlaceholderAsErrorMessage() {
+    // Mirrors Java/Python: a disallowed file in a failed task's status becomes placeholder text,
+    // and
+    // that text IS used as the error message. (The user-input path skips placeholders; this one
+    // does
+    // not.) Pins the parity fix so the earlier placeholder-skip regression cannot return unnoticed.
+    val file = FilePart(FileWithUri("text/plain", "a.txt", "gs://bucket/a.txt"))
+    val statusMessage = Message.builder().role(Message.Role.ROLE_AGENT).parts(listOf(file)).build()
+    val status = TaskStatus(TaskState.TASK_STATE_FAILED, statusMessage, null)
+    val task =
+      Task.builder()
+        .id("task-1")
+        .contextId("context-1")
+        .status(status)
+        .artifacts(emptyList())
+        .build()
+
+    val result = task.toAdkEvent(invocationContext)
+
+    assertThat(result.errorMessage).startsWith("[A2A file reference not loaded:")
+    assertThat(result.errorMessage).contains("a.txt")
+    assertThat(result.content?.parts.orEmpty()).isEmpty()
   }
 
   @Test
